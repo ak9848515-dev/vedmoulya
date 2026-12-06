@@ -9,34 +9,57 @@
 // single-use `state`, and email-verification tokens could never be issued.
 // The fix binds an ISO-8601 string with an explicit `::timestamptz` cast.
 //
-// Gated on engine availability with the repository's established
-// convention: (postgresAvailable ? describe : describe.skip).
-// NON-DESTRUCTIVE: rows are namespaced per run and deleted in afterAll
-// with a scoped DELETE. No table is dropped.
+// ISOLATION (not just unique ids): all tables live in a DEDICATED PER-RUN
+// schema created by this suite. Every connection of the suite pool carries
+// `search_path = <schema>` from connection time (postgres-js
+// `connection.search_path`), so the unqualified SQL in the stores resolves
+// there and the shared `public` tables of an application database are never
+// read or written. afterAll drops ONLY that schema and ends the pools inside
+// `finally`, so cleanup runs even when setup or a test fails.
+//
+// GATING: `getTestPostgres()` validates POSTGRES_TEST_URL before any socket
+// is opened. Missing/invalid → this file fails immediately; a validated
+// variable whose localhost engine is not listening → suite is skipped.
 // ──────────────────────────────────────────────────────────────────
 
-import { randomUUID } from 'node:crypto';
-import postgres from 'postgres';
 import { drizzle } from 'drizzle-orm/postgres-js';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { PostgresOAuthStateStore } from '../src/infrastructure/persistence/OAuthStateStore.js';
 import { PostgresVerificationTokenStore } from '../src/infrastructure/persistence/VerificationTokenStore.js';
 import * as schema from '../src/schema/users.js';
+import {
+  closeTestPostgres,
+  createTestSchema,
+  getTestPostgres,
+  newTestPool,
+} from './test-postgres-safety.ts';
 
-const databaseUrl =
-  process.env.POSTGRES_TEST_URL ?? 'postgres://vedmoulya:vedmoulya-dev@localhost:5432/vedmoulya';
+/** Validation gate: throws (fails this file) before any connection is opened. */
+const { sql: bootstrapSql } = getTestPostgres();
 
-const sql = postgres(databaseUrl, { max: 2, connect_timeout: 3 });
+const isolated = createTestSchema('identity_stores');
+
+// Session pinned at connection time → unqualified store SQL hits this schema.
+let sql = newTestPool(isolated.name, { max: 1 });
 
 let postgresAvailable = false;
-try {
-  await sql`SELECT 1`;
-  postgresAvailable = true;
-} catch {
-  postgresAvailable = false;
-}
+await (async (): Promise<void> => {
+  try {
+    await bootstrapSql`SELECT 1`;
+    await isolated.create();
+    const rows = (await sql.unsafe('SELECT current_schema() AS s')) as Array<{ s: string }>;
+    if (rows[0]?.s !== isolated.name) {
+      throw new Error('isolated schema is not pinned on the suite connection');
+    }
+    postgresAvailable = true;
+  } catch (error) {
+    postgresAvailable = false;
+    if (/isolated schema is not pinned/.test((error as Error).message)) throw error;
+  }
+})();
 
-const runId = `${Date.now().toString(36)}${randomUUID().slice(0, 6)}`;
+// Rows are unique per run as well (belt and braces for debuggability).
+const runId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 const userId = `usr_pgstore_${runId}`;
 const otherUserId = `usr_pgstore_other_${runId}`;
 const stateHash = `state_pg_${runId}`;
@@ -48,20 +71,42 @@ const oauthStore = new PostgresOAuthStateStore(db);
 const oauthStoreAfterRestart = new PostgresOAuthStateStore(db);
 const verificationStore = new PostgresVerificationTokenStore(db);
 
-const FUTURE = () => new Date(Date.now() + 10 * 60 * 1000);
-const PAST = () => new Date(Date.now() - 60 * 1000);
+const FUTURE = (): Date => new Date(Date.now() + 10 * 60 * 1000);
+const PAST = (): Date => new Date(Date.now() - 60 * 1000);
 
 (postgresAvailable ? describe : describe.skip)('Identity stores (real PostgreSQL)', () => {
-  beforeAll(async () => {
-    await oauthStore.ensureTable();
-    await verificationStore.ensureTable();
+  afterAll(async () => {
+    // Every statement is scoped to this run's OWN schema and rows; then the
+    // schema itself is dropped. Pools close in `finally` on any outcome.
+    try {
+      try {
+        await sql`DELETE FROM oauth_states WHERE state_hash LIKE ${`${stateHash}%`}`;
+        await sql`DELETE FROM email_verifications WHERE user_id IN (${userId}, ${otherUserId})`;
+        await sql.unsafe(`DROP SCHEMA IF EXISTS "${isolated.name}" CASCADE`);
+      } finally {
+        await sql.end({ timeout: 5 });
+      }
+    } finally {
+      await closeTestPostgres();
+    }
   });
 
-  afterAll(async () => {
-    // Scoped cleanup of THIS run's rows only.
-    await sql`DELETE FROM oauth_states WHERE state_hash = ${stateHash}`;
-    await sql`DELETE FROM email_verifications WHERE user_id IN (${userId}, ${otherUserId})`;
-    await sql.end({ timeout: 5 });
+  it('provisions its tables in the isolated schema, not the default one', async () => {
+    await oauthStore.ensureTable();
+    await verificationStore.ensureTable();
+
+    const tables = (await sql.unsafe(
+      `SELECT table_name FROM information_schema.tables
+        WHERE table_schema = '${isolated.name}' ORDER BY table_name`,
+    )) as Array<{ table_name: string }>;
+    expect(tables.map((row) => row.table_name)).toEqual(['email_verifications', 'oauth_states']);
+
+    // …and nothing of ours landed in `public`.
+    const publicTables = (await sql.unsafe(
+      `SELECT table_name FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name IN ('oauth_states','email_verifications')`,
+    )) as Array<{ table_name: string }>;
+    expect(publicTables).toEqual([]);
   });
 
   it('OAuth state save/consume works on the engine and is single-use across instances', async () => {

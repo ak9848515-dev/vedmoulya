@@ -65,6 +65,35 @@ export interface MigrationExecutor {
   execute(query: SQL): Promise<unknown>;
 }
 
+/** One stable key serializes migration runners across independent processes. */
+const IDENTITY_MIGRATION_ADVISORY_LOCK = 20260215001;
+
+/**
+ * Run work in a Drizzle transaction when backed by the real postgres-js
+ * database. The in-memory unit-test executor has no transaction method, so
+ * it deliberately uses the same callback without a database transaction.
+ * Production always receives getDatabase(), which is a Drizzle database.
+ */
+async function withMigrationTransaction<T>(
+  db: MigrationExecutor,
+  work: (executor: MigrationExecutor) => Promise<T>,
+): Promise<T> {
+  const database = db as unknown as IdentityDatabase;
+  if (typeof database.transaction !== 'function') {
+    return work(db);
+  }
+
+  return database.transaction(async (tx) => {
+    const executor: MigrationExecutor = {
+      execute: async (query) => await tx.execute(query),
+    };
+    await executor.execute(
+      sql`SELECT pg_advisory_xact_lock(${IDENTITY_MIGRATION_ADVISORY_LOCK}::bigint)`,
+    );
+    return work(executor);
+  });
+}
+
 export const MIGRATION_LEDGER_TABLE = 'identity_schema_migrations';
 
 export interface IdentityMigration {
@@ -270,20 +299,29 @@ export interface MigrationRunResult {
  */
 export async function runIdentityMigrations(db: MigrationExecutor): Promise<MigrationRunResult> {
   assertMigrationOrder(IDENTITY_MIGRATIONS);
-  const pending = await pendingMigrations(db);
-  const alreadyApplied = IDENTITY_MIGRATIONS.filter((m) => !pending.includes(m)).map((m) => m.id);
 
-  const applied: string[] = [];
-  for (const migration of pending) {
-    await migration.up(db);
-    await db.execute(sql`
-      INSERT INTO identity_schema_migrations (id, description)
-      VALUES (${migration.id}, ${migration.description})
-      ON CONFLICT (id) DO NOTHING
-    `);
-    applied.push(migration.id);
-  }
-  return { applied, alreadyApplied };
+  return withMigrationTransaction(db, async (tx) => {
+    // Read the ledger only after acquiring the transaction-scoped advisory
+    // lock. A competing process therefore sees the committed result of the
+    // previous runner instead of applying the same DDL concurrently.
+    const pending = await pendingMigrations(tx);
+    const pendingIds = new Set(pending.map((migration) => migration.id));
+    const alreadyApplied = IDENTITY_MIGRATIONS.filter(
+      (migration) => !pendingIds.has(migration.id),
+    ).map((migration) => migration.id);
+
+    const applied: string[] = [];
+    for (const migration of pending) {
+      await migration.up(tx);
+      await tx.execute(sql`
+        INSERT INTO identity_schema_migrations (id, description)
+        VALUES (${migration.id}, ${migration.description})
+        ON CONFLICT (id) DO NOTHING
+      `);
+      applied.push(migration.id);
+    }
+    return { applied, alreadyApplied };
+  });
 }
 
 export interface MigrationStatusEntry {
@@ -360,18 +398,21 @@ export async function rollbackIdentityMigrations(
   if (options.to && targetIndex === -1) {
     throw new Error(`Unknown migration id for rollback target: ${options.to}`);
   }
-  const applied = new Set(await appliedMigrationIds(db));
-  const candidates = IDENTITY_MIGRATIONS.filter((m) => applied.has(m.id)).filter(
-    (_m, index) => index > targetIndex,
-  );
 
-  const rolledBack: string[] = [];
-  for (const migration of [...candidates].reverse()) {
-    await migration.down(db);
-    await db.execute(sql`DELETE FROM identity_schema_migrations WHERE id = ${migration.id}`);
-    rolledBack.push(migration.id);
-  }
-  return rolledBack;
+  return withMigrationTransaction(db, async (tx) => {
+    const applied = new Set(await appliedMigrationIds(tx));
+    const candidates = IDENTITY_MIGRATIONS.filter((migration) => applied.has(migration.id)).filter(
+      (_migration, index) => index > targetIndex,
+    );
+
+    const rolledBack: string[] = [];
+    for (const migration of [...candidates].reverse()) {
+      await migration.down(tx);
+      await tx.execute(sql`DELETE FROM identity_schema_migrations WHERE id = ${migration.id}`);
+      rolledBack.push(migration.id);
+    }
+    return rolledBack;
+  });
 }
 
 // ── Process-wide single-flight bootstrap ─────────────────────────────────

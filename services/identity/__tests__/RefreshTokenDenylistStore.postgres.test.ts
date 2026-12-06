@@ -5,59 +5,108 @@
 // The in-memory store is covered hermetically elsewhere; this file proves
 // the DURABLE path that production/staging actually selects
 // (createRefreshTokenDenylistStore() returns the Postgres store when
-// NODE_ENV is production/staging). It is gated on engine availability with
-// the repository's established convention — (postgresAvailable ? describe :
-// describe.skip) — exactly like s10-postgres-durability.test.ts,
-// PostgresKnowledgeRepository.postgres.test.ts and PersistenceStores.test.ts.
+// NODE_ENV is production/staging).
 //
-// NON-DESTRUCTIVE: every row this suite creates is namespaced with a unique
-// per-run id and removed in afterAll with a user-scoped DELETE. No table is
-// dropped, no other suite's rows are touched.
+// ISOLATION (not just unique ids): all tables live in a DEDICATED PER-RUN
+// schema. Every connection of the suite pool carries `search_path` from
+// connection time (postgres-js `connection.search_path`), so the store's
+// unqualified SQL resolves there and the shared `public` tables are never
+// touched. afterAll drops ONLY that schema and ends the pool inside
+// `finally`, so cleanup runs even when setup or a test fails.
+//
+// CLEANUP GUARD: `store.cleanup()` is UNSCOPED SQL (`DELETE … WHERE
+// expires_at <= now()`), so this suite asserts the session is inside its
+// PRIVATE schema (which only this run wrote to) before calling it.
+//
+// GATING: `getTestPostgres()` validates POSTGRES_TEST_URL before any socket
+// is opened. Missing/invalid → this file fails immediately; a validated
+// variable whose localhost engine is not listening → suite is skipped.
 // ──────────────────────────────────────────────────────────────────
 
-import { randomUUID } from 'node:crypto';
-import postgres from 'postgres';
 import { drizzle } from 'drizzle-orm/postgres-js';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { PostgresRefreshTokenDenylistStore } from '../src/infrastructure/persistence/RefreshTokenDenylistStore.js';
+import { afterAll, describe, expect, it } from 'vitest';
+import {
+  PostgresRefreshTokenDenylistStore,
+  hashRefreshJti,
+} from '../src/infrastructure/persistence/RefreshTokenDenylistStore.js';
 import * as schema from '../src/schema/users.js';
+import {
+  closeTestPostgres,
+  createTestSchema,
+  getTestPostgres,
+  newTestPool,
+} from './test-postgres-safety.ts';
 
-const databaseUrl =
-  process.env.POSTGRES_TEST_URL ?? 'postgres://vedmoulya:vedmoulya-dev@localhost:5432/vedmoulya';
+/** Validation gate: throws (fails this file) before any connection is opened. */
+const { sql: bootstrapSql } = getTestPostgres();
 
-const sql = postgres(databaseUrl, { max: 2, connect_timeout: 3 });
+const isolated = createTestSchema('identity_denylist');
+
+// Session pinned at connection time → unqualified store SQL hits this schema.
+let sql = newTestPool(isolated.name, { max: 1 });
 
 let postgresAvailable = false;
-try {
-  await sql`SELECT 1`;
-  postgresAvailable = true;
-} catch {
-  postgresAvailable = false;
-}
+await (async (): Promise<void> => {
+  try {
+    await bootstrapSql`SELECT 1`;
+    await isolated.create();
+    const rows = (await sql.unsafe('SELECT current_schema() AS s')) as Array<{ s: string }>;
+    if (rows[0]?.s !== isolated.name) {
+      throw new Error('isolated schema is not pinned on the suite connection');
+    }
+    postgresAvailable = true;
+  } catch (error) {
+    postgresAvailable = false;
+    if (/isolated schema is not pinned/.test((error as Error).message)) throw error;
+  }
+})();
 
-const runId = `${Date.now().toString(36)}${randomUUID().slice(0, 6)}`;
+const runId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 const userId = `usr_pgtest_${runId}`;
 const otherUserId = `usr_pgtest_other_${runId}`;
 
-const store = new PostgresRefreshTokenDenylistStore(drizzle(sql, { schema }));
+const db = drizzle(sql, { schema });
+const store = new PostgresRefreshTokenDenylistStore(db);
 /** A second, independent instance = the same process after a restart, or
  *  another instance in a multi-instance deployment. */
-const storeAfterRestart = new PostgresRefreshTokenDenylistStore(drizzle(sql, { schema }));
+const storeAfterRestart = new PostgresRefreshTokenDenylistStore(db);
 
-const FUTURE = () => new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-const PAST = () => new Date(Date.now() - 60 * 1000);
+const FUTURE = (): Date => new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+const PAST = (): Date => new Date(Date.now() - 60 * 1000);
 
 (postgresAvailable ? describe : describe.skip)(
   'RefreshTokenDenylistStore (real PostgreSQL)',
   () => {
-    beforeAll(async () => {
-      await store.ensureTable();
+    afterAll(async () => {
+      // Scoped cleanup of THIS run's rows only, then this suite's own schema.
+      // Pools close in `finally` on any outcome.
+      try {
+        try {
+          await sql`DELETE FROM refresh_token_denylist WHERE user_id IN (${userId}, ${otherUserId})`;
+          await sql.unsafe(`DROP SCHEMA IF EXISTS "${isolated.name}" CASCADE`);
+        } finally {
+          await sql.end({ timeout: 5 });
+        }
+      } finally {
+        await closeTestPostgres();
+      }
     });
 
-    afterAll(async () => {
-      // Scoped cleanup of THIS run's rows only.
-      await sql`DELETE FROM refresh_token_denylist WHERE user_id IN (${userId}, ${otherUserId})`;
-      await sql.end({ timeout: 5 });
+    it('provisions its table in the isolated schema, not the default one', async () => {
+      await store.ensureTable();
+
+      const tables = (await sql.unsafe(
+        `SELECT table_name FROM information_schema.tables
+          WHERE table_schema = '${isolated.name}' ORDER BY table_name`,
+      )) as Array<{ table_name: string }>;
+      expect(tables.map((row) => row.table_name)).toEqual(['refresh_token_denylist']);
+
+      // …and this suite created nothing in `public`.
+      const publicTables = (await sql.unsafe(
+        `SELECT table_name FROM information_schema.tables
+          WHERE table_schema = 'public' AND table_name = 'refresh_token_denylist'`,
+      )) as Array<{ table_name: string }>;
+      expect(publicTables).toEqual([]);
     });
 
     it('claim wins exactly once and survives a new store instance (restart)', async () => {
@@ -94,7 +143,7 @@ const PAST = () => new Date(Date.now() - 60 * 1000);
       // wall-clock instant, not a value shifted by (Node zone − DB zone).
       // AuthService compares this value against a refresh token's `iat`; a
       // shifted value silently widens the logout gap. This assertion fails if
-      // the read stops normalising through `AT TIME ZONE current_setting(...)`.
+      // the read stops normalising through `col::timestamptz`.
       expect(revokedAt!.getTime()).toBeGreaterThanOrEqual(before - 2_000);
       expect(Math.abs(Date.now() - revokedAt!.getTime())).toBeLessThan(5_000);
 
@@ -119,9 +168,30 @@ const PAST = () => new Date(Date.now() - 60 * 1000);
       expect(await store.isRevoked(liveJti)).toBe(true);
 
       // …and cleanup reclaims the expired row only.
+      //
+      // The store's `cleanup()` is UNSCOPED by design. It is safe to call here
+      // because the session is pinned to this run's PRIVATE schema, which
+      // holds only rows this suite created. The scope assertion below pins
+      // that precondition so a mis-pinned connection fails loudly instead of
+      // deleting anything:
+      const scope = (await sql.unsafe(
+        `SELECT table_schema FROM information_schema.tables
+          WHERE table_name = 'refresh_token_denylist' AND table_schema = current_schema()`,
+      )) as Array<{ table_schema: string }>;
+      expect(scope.map((row) => row.table_schema)).toEqual([isolated.name]);
+
       const removed = await store.cleanup();
       expect(removed).toBeGreaterThanOrEqual(1);
+      expect(await store.isRevoked(expiredJti)).toBe(false);
       expect(await store.isRevoked(liveJti)).toBe(true);
+
+      // Independent SQL cross-check of the same predicate inside this run's
+      // schema: the expired row is really gone and the live one remains.
+      const expiredRows = (await sql.unsafe(
+        `SELECT id FROM refresh_token_denylist
+          WHERE jti_hash = '${hashRefreshJti(expiredJti)}' AND expires_at <= now()`,
+      )) as Array<{ id: string }>;
+      expect(expiredRows).toEqual([]);
     });
   },
 );

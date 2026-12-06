@@ -33,10 +33,25 @@ accident.
 
 These suites probe the server with `SELECT 1` and skip when it is unreachable:
 
-- `services/identity/__tests__/*.postgres.test.ts`
 - `services/knowledge/src/infrastructure/persistence/__tests__/*.postgres.test.ts`
 - `packages/mission-runtime/src/__tests__/s10-postgres-*.test.ts`
 - `services/api/src/__tests__/*Postgres.test.ts`, `PersistenceStores.test.ts`
+
+The identity suites (`services/identity/__tests__/*.postgres.test.ts`) follow a
+**stricter, fail-closed** contract instead (see
+`services/identity/__tests__/test-postgres-safety.ts`):
+
+| Condition                                                         | Result                        |
+| ----------------------------------------------------------------- | ----------------------------- |
+| `POSTGRES_TEST_URL` unset or empty                                | suite **FAILS** (never skips) |
+| host is not `localhost` / `127.0.0.1`                             | suite **FAILS**               |
+| database name is not exactly `vedmoulya_identity_test`            | suite **FAILS**               |
+| DSN carries query params / session `options` (e.g. `search_path`) | suite **FAILS**               |
+| server not listening on loopback                                  | suite skips                   |
+
+They must point only at a dedicated test database; a missing variable can never
+fall through to an application database. Each run gets its own throwaway schema
+(`identity_test_*`, `idm_test_*`, …) and drops only that schema afterwards.
 
 They default to `postgres://vedmoulya:vedmoulya-dev@localhost:5432/vedmoulya`
 and only run when that server actually answers. Unlike the payment suite they
@@ -63,9 +78,26 @@ CONTENT_AGENCY_TEST_DATABASE_URL='postgres://postgres:pw@127.0.0.1:5433/m002_tes
 # 4. Other persistence suites
 POSTGRES_TEST_URL='postgres://postgres:pw@127.0.0.1:5433/m002_test' \
   npx vitest run services/identity/__tests__/IdentityStores.postgres.test.ts
+```
+
+For the identity suites the URL is not a DSN — it must target a **dedicated
+database** that is created once, because the name is validated exactly:
+
+```bash
+# once: dedicated database for the identity suites
+docker exec vedmoulya-pg-test createdb -U postgres vedmoulya_identity_test
+
+POSTGRES_TEST_URL='postgres://postgres:pw@127.0.0.1:5433/vedmoulya_identity_test' \
+  npx vitest run services/identity/__tests__/migrations.postgres.test.ts
+```
+
+Docker-compose users: `node scripts/vm-create-identity-db.mjs` creates
+`vedmoulya_identity` / `vedmoulya_identity_test` in the local compose server.
 
 # 5. Tear down
+
 docker rm -f vedmoulya-pg-test
+
 ```
 
 On Windows the same commands work in Git Bash; only the shell syntax for
@@ -90,3 +122,4 @@ transaction double, and `packages/domain/src/content-agency/__tests__/` covers
 the money, evidence and idempotency primitives. Those run on every `npm test`.
 The PostgreSQL suite adds only the transport-level checks (real
 `SELECT … FOR UPDATE`, real unique indexes, real migrations).
+```
