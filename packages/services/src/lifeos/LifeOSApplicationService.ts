@@ -68,6 +68,8 @@ export class LifeOSApplicationService {
     knowledgeService: KnowledgeApplicationService,
     aiService: AIOrchestrationService,
   ) {
+    this.health = new LifeOSHealthService();
+
     this.assembler = new LifeOSAssembler(
       dashboardService,
       careerService,
@@ -80,10 +82,11 @@ export class LifeOSApplicationService {
       executionService,
       knowledgeService,
       aiService,
+      this.health,
     );
+
     this.cache = new LifeOSCacheService(300_000);
     this.config = new LifeOSConfigurationService();
-    this.health = new LifeOSHealthService();
     this.analytics = new LifeOSAnalyticsService();
     this.search = new LifeOSSearchService();
     this.navigation = new LifeOSNavigationService();

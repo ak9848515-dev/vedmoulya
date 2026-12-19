@@ -1029,7 +1029,29 @@ describe('LifeOSApplicationService', () => {
     svc.reportModuleHealth('career', 'degraded', 200);
     expect(svc.isHealthy()).toBe(false);
   });
+  it('shares assembler health reports with application service', async () => {
+    const mocks = createMockModuleServices();
 
+    const svc = new LifeOSApplicationService(
+      mocks.dashboard as any,
+      mocks.career as any,
+      mocks.learning as any,
+      mocks.business as any,
+      mocks.marketplace as any,
+      mocks.identity as any,
+      mocks.memory as any,
+      mocks.decision as any,
+      mocks.execution as any,
+      mocks.knowledge as any,
+      mocks.ai as any,
+    );
+
+    const result = await svc.getLifeOS('u1');
+
+    expect(result.success).toBe(true);
+    expect(result.data?.platformHealth.overall).toBe('healthy');
+    expect(svc.isHealthy()).toBe(true);
+  });
   it('getAnalytics and getCacheMetrics return data', () => {
     const mocks = createMockModuleServices();
     const svc = new LifeOSApplicationService(

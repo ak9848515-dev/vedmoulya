@@ -61,6 +61,7 @@ export class LifeOSAssembler {
     private readonly _executionService: ExecutionApplicationService,
     private readonly _knowledgeService: KnowledgeApplicationService,
     private readonly _aiService: AIOrchestrationService,
+    healthService?: LifeOSHealthService,
   ) {
     this.mapper = new LifeOSDTOMapper();
     this.timeline = new LifeOSTimelineService();
@@ -69,7 +70,7 @@ export class LifeOSAssembler {
     this.quickActions = new LifeOSQuickActionService();
     this.insights = new LifeOSInsightService();
     this.metrics = new LifeOSMetricsService();
-    this.health = new LifeOSHealthService();
+    this.health = healthService ?? new LifeOSHealthService();
     this.config = new LifeOSConfigurationService();
   }
 
